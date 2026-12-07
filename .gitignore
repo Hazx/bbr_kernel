@@ -1,0 +1,23 @@
+# 构建产物和临时目录
+/输出/
+/output/
+/outputs/
+/dist/
+/.tmp/
+/.cache/
+*.deb
+*.ddeb
+*.buildinfo
+*.changes
+*.log
+__pycache__/
+*.pyc
+
+# 本地环境和编辑器文件
+.env
+.env.*
+!.env.example
+.DS_Store
+Thumbs.db
+*.swp
+*~
