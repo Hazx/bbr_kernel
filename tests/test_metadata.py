@@ -131,6 +131,17 @@ class MetadataTests(unittest.TestCase):
             self.assertEqual(result["builder"]["base"], selected)
             self.assertEqual(result["builder"]["userspace_base"], selected)
             self.assertEqual(result["builder"]["image_id"], "sha256:test")
+            self.assertEqual(result["patches"]["local_fixes"], [])
+            fixes = root / "provenance/local-fixes"
+            fixes.mkdir()
+            maintenance = {"id": "bbrv3-snd-ssthresh-write-once",
+                           "upstream_commit": "fd571afb05ebaeac5d8f09460a0640d4cf6755f8",
+                           "functions": {"bbr_init": "applied", "bbr_check_drain": "already-present"}}
+            (fixes / "ssthresh.json").write_text(json.dumps(maintenance), encoding="utf-8")
+            with patch.dict(os.environ, environment, clear=True):
+                metadata.manifest(root)
+            result = json.loads((root / "manifest.json").read_text(encoding="utf-8"))
+            self.assertEqual(result["patches"]["local_fixes"], [maintenance])
 
 
 if __name__ == "__main__":

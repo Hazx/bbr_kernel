@@ -31,6 +31,8 @@ bash build.sh kernel --arch amd64 --release 1.0-r0 --base-image ubuntu:noble-202
 
 内核源码、补丁来源、编译器和打包依赖均由脚本在运行时下载。APT 使用按架构区分的清华镜像源及 Ubuntu 签名索引，BBRv3 使用固定 Git 提交。
 
+固定 BBRv3 移植完成后，构建脚本会检查并补齐两处 `snd_ssthresh` 的 `WRITE_ONCE` 并发访问标注；已有修复自动保留。来源、实际修改与哈希写入构建清单，详见 [来源与维护](docs/来源与维护.md#bbrv3-本地维护修复)。
+
 ## 内核来源与版本
 
 默认在实际构建时选择 Noble 仓库中最新的 `linux` 6.8 GA 源包版本，选定后本次构建使用该完整版本，并保存版本、源文件哈希和 `.dsc`。重建特定版本时显式指定：

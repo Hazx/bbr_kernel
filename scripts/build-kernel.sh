@@ -84,6 +84,10 @@ for commit in "${commits[@]}"; do
     python3 "$INPUT/scripts/patches.py" apply "$commit" "$patch_file" "$OUT" \
         || die "补丁应用失败：$commit；详见 logs/patch-conflicts/"
 done
+for fix in ${LOCAL_FIXES:-}; do
+    python3 "$INPUT/scripts/patches.py" maintain "$fix" "$OUT" \
+        || die "本地维护修复失败：$fix；详见 logs/local-fixes/"
+done
 git diff --cached --binary > "$OUT/provenance/applied.patch"
 git diff --cached --check
 unset GIT_ALTERNATE_OBJECT_DIRECTORIES

@@ -186,7 +186,9 @@ def manifest(root):
         "builder": {"image_id": env["BUILDER_ID"], "base": env["BASE_IMAGE"], "userspace_base": env["BASE_IMAGE"],
                     "userspace": "Ubuntu 24.04", "packages": "provenance/build-packages.tsv"},
         "patches": {"repository": "https://github.com/xanmod/linux.git", "commits": commits,
-                    "checksums": "provenance/patch-sha256.txt", "status": "provenance/patch-status.tsv"},
+                    "checksums": "provenance/patch-sha256.txt", "status": "provenance/patch-status.tsv",
+                    "local_fixes": [json.loads(path.read_text(encoding="utf-8")) for path in sorted(
+                        (root / "provenance/local-fixes").glob("*.json"))]},
         "config_sha256": digest(root / "config" / "kernel.config"),
         "packages": json.loads((root / "provenance" / "packages.json").read_text()),
         "headers_external_module_check": "passed",

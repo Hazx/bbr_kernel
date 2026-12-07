@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""应用固定补丁，并对已知 ECN 插入位置差异作受约束的移植。"""
+"""应用固定补丁、受约束的 ECN 移植及已审核的本地维护修复。"""
 import ast
 import difflib
+import hashlib
 import json
 from pathlib import Path
 import re
@@ -14,6 +15,8 @@ ECT_COMMIT = "dc9d84f1c22f6127961c639f4a438a0eae3de155"
 HEADER_PATH = "include/net/tcp.h"
 ECN_FILES = {HEADER_PATH, "include/uapi/linux/rtnetlink.h", "net/ipv4/tcp_minisocks.c", "net/ipv4/tcp_output.c"}
 ECT_FILES = {HEADER_PATH, "net/ipv4/tcp_bbr.c", "net/ipv4/tcp_output.c"}
+SSTHRESH_FIX = "bbrv3-snd-ssthresh-write-once"
+SSTHRESH_UPSTREAM = "fd571afb05ebaeac5d8f09460a0640d4cf6755f8"
 ECN_HELPER = """static inline void tcp_set_ecn_low_from_dst(struct sock *sk,
                                           const struct dst_entry *dst)
 {
@@ -203,6 +206,123 @@ def save_diagnostics(out, commit, patch_file, reason):
     print(f"补丁诊断已保存：logs/patch-conflicts/{commit}/", file=sys.stderr)
 
 
+def c_code(text):
+    """屏蔽注释和字面量，保留偏移与换行，避免将说明文字识别为代码。"""
+    pattern = r'/\*.*?\*/|//[^\n]*|"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\''
+    return re.sub(pattern, lambda match: re.sub(r"[^\n]", " ", match[0]), text, flags=re.S)
+
+
+def c_function(code, name):
+    matches = list(re.finditer(rf"\bvoid\s+{name}\s*\([^;{{}}]*\)\s*\{{", code))
+    if len(matches) != 1:
+        raise ValueError(f"无法唯一识别 {name} 函数")
+    start = matches[0].end() - 1
+    depth = 0
+    for end in range(start, len(code)):
+        if code[end] == "{":
+            depth += 1
+        elif code[end] == "}":
+            depth -= 1
+            if depth == 0:
+                return start, end + 1
+    raise ValueError(f"{name} 函数边界不完整")
+
+
+def ssthresh_changes(text):
+    code = c_code(text)
+    if len(re.findall(r"^\s*#\s*define\s+BBR_VERSION\s+3\s*$", code, re.M)) != 1:
+        raise ValueError("维护修复仅适用于已确认的 BBRv3 实现")
+    targets = (
+        ("bbr_check_drain", r"\btcp_sk\s*\(\s*sk\s*\)\s*->\s*snd_ssthresh",
+         r"bbr_inflight\s*\(\s*sk\s*,\s*bbr_max_bw\s*\(\s*sk\s*\)\s*,\s*BBR_UNIT\s*\)",
+         "WRITE_ONCE(tcp_sk(sk)->snd_ssthresh,\n{indent}\t   bbr_inflight(sk, bbr_max_bw(sk), BBR_UNIT));"),
+        ("bbr_init", r"\btp\s*->\s*snd_ssthresh", r"TCP_INFINITE_SSTHRESH",
+         "WRITE_ONCE(tp->snd_ssthresh, TCP_INFINITE_SSTHRESH);"),
+    )
+    edits, states = [], {}
+    for name, field, value, replacement in targets:
+        start, end = c_function(code, name)
+        body = code[start:end]
+        if len(re.findall(r"\bsnd_ssthresh\b", body)) != 1:
+            raise ValueError(f"{name} 中 snd_ssthresh 的使用不符合已审核形式")
+        old = list(re.finditer(field + r"\s*=\s*" + value + r"\s*;", body))
+        fixed = list(re.finditer(r"\bWRITE_ONCE\s*\(\s*" + field + r"\s*,\s*" + value + r"\s*\)\s*;", body))
+        if len(old) == 1 and not fixed:
+            first, last = start + old[0].start(), start + old[0].end()
+            indent = re.match(r"[ \t]*", text[text.rfind("\n", 0, first) + 1:first])[0]
+            edits.append((first, last, replacement.format(indent=indent)))
+            states[name] = "applied"
+        elif len(fixed) == 1 and not old:
+            states[name] = "already-present"
+        else:
+            raise ValueError(f"{name} 的 snd_ssthresh 写入发生未知变化，停止修复")
+    # 两个函数全部核对完才生成结果，未知第二处不会留下第一处的部分修改。
+    for first, last, replacement in sorted(edits, reverse=True):
+        text = text[:first] + replacement + text[last:]
+    return text, states
+
+
+def apply_local_fix(fix, out):
+    if fix != SSTHRESH_FIX:
+        raise ValueError(f"不支持的本地维护修复：{fix}")
+    path = Path("net/ipv4/tcp_bbr.c")
+    try:
+        if git("ls-files", "-u").stdout:
+            raise ValueError("源码存在未合并文件，不能执行维护修复")
+        git("ls-files", "--error-unmatch", "--", str(path))
+        if git("diff", "--quiet", "--", str(path), check=False).returncode:
+            raise ValueError("BBR 源码有未暂存修改，停止维护修复")
+        raw = path.read_bytes()
+        if b"\r" in raw:
+            raise ValueError("BBR 源码行尾异常")
+        before = raw.decode("utf-8")
+        after, states = ssthresh_changes(before)
+        after_hash = hashlib.sha256(after.encode()).hexdigest()
+        directory = out / "provenance/local-fixes"
+        directory.mkdir(parents=True, exist_ok=True)
+        record_file = directory / f"{fix}.json"
+        patch_file = directory / f"{fix}.patch"
+        if record_file.exists():
+            record = json.loads(record_file.read_text(encoding="utf-8"))
+            if (before == after and record.get("after_sha256") == after_hash
+                    and record.get("upstream_commit") == SSTHRESH_UPSTREAM
+                    and patch_file.is_file()
+                    and record.get("patch_sha256") == hashlib.sha256(patch_file.read_bytes()).hexdigest()):
+                print(f"维护修复已核验，保留原追溯记录：{fix}")
+                return
+            raise ValueError("已有维护记录与当前源码或补丁不一致")
+        delta = ""
+        if before != after:
+            old_hash = git("hash-object", "-w", "--stdin", data=before).stdout.strip()
+            new_hash = git("hash-object", "-w", "--stdin", data=after).stdout.strip()
+            delta = (f"diff --git a/{path.as_posix()} b/{path.as_posix()}\n"
+                     f"index {old_hash}..{new_hash} 100644\n" + "".join(difflib.unified_diff(
+                         before.splitlines(True), after.splitlines(True),
+                         fromfile=f"a/{path.as_posix()}", tofile=f"b/{path.as_posix()}")))
+        patch_file.write_text(delta, encoding="utf-8", newline="\n")
+        if delta:
+            git("apply", "--check", "--index", str(patch_file))
+            git("apply", "--index", str(patch_file))
+        record = {
+            "id": fix, "upstream_commit": SSTHRESH_UPSTREAM,
+            "stable_reference": "d8068252f0435938ccb36e24e9c07475e5dff381",
+            "path": path.as_posix(), "functions": states,
+            "before_sha256": hashlib.sha256(raw).hexdigest(), "after_sha256": after_hash,
+            "patch": f"provenance/local-fixes/{fix}.patch",
+            "patch_sha256": hashlib.sha256(patch_file.read_bytes()).hexdigest(),
+        }
+        record_file.write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8", newline="\n")
+        print(f"维护修复完成：{fix}；{states}")
+    except (ValueError, OSError) as error:
+        directory = out / "logs/local-fixes" / fix
+        directory.mkdir(parents=True, exist_ok=True)
+        (directory / "error.txt").write_text(str(error) + "\n", encoding="utf-8")
+        if path.is_file():
+            shutil.copyfile(path, directory / "tcp_bbr.c")
+        (directory / "index.diff").write_text(git("diff", "--cached", "--", str(path), check=False).stdout, encoding="utf-8")
+        raise
+
+
 def apply_one(commit, patch_file, out):
     if not re.fullmatch(r"[0-9a-f]{40}", commit):
         raise ValueError("补丁 commit 不合法")
@@ -252,9 +372,12 @@ def apply_one(commit, patch_file, out):
 
 if __name__ == "__main__":
     try:
-        if len(sys.argv) != 5 or sys.argv[1] != "apply":
-            raise ValueError("用法：patches.py apply COMMIT PATCH OUT")
-        apply_one(sys.argv[2], Path(sys.argv[3]).resolve(), Path(sys.argv[4]).resolve())
+        if len(sys.argv) == 5 and sys.argv[1] == "apply":
+            apply_one(sys.argv[2], Path(sys.argv[3]).resolve(), Path(sys.argv[4]).resolve())
+        elif len(sys.argv) == 4 and sys.argv[1] == "maintain":
+            apply_local_fix(sys.argv[2], Path(sys.argv[3]).resolve())
+        else:
+            raise ValueError("用法：patches.py apply COMMIT PATCH OUT | maintain FIX OUT")
     except (ValueError, OSError) as error:
         print(f"错误：{error}", file=sys.stderr)
         sys.exit(1)
